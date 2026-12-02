@@ -300,6 +300,14 @@ impl filmcraft_export::FrameRenderer for GpuFrameRenderer {
     fn render_plan_rgba8(&mut self, plan: &filmcraft_render::plan::FramePlan) -> Option<(usize, usize, Vec<u8>)> {
         self.0.render_plan_rgba8(plan)
     }
+
+    fn yuv420(&self) -> bool {
+        self.0.converts_yuv420()
+    }
+
+    fn render_plan_yuv420(&mut self, plan: &filmcraft_render::plan::FramePlan) -> Option<(usize, usize, Vec<u8>)> {
+        self.0.render_plan_yuv420(plan)
+    }
 }
 
 fn register_gpu_frame_renderer() {

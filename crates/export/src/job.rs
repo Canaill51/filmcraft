@@ -169,7 +169,8 @@ fn render_batch(
             }
             if let Some(prepare) = prepare {
                 let index = u64::try_from(fi - f0).unwrap_or(u64::MAX);
-                prepare(&EncoderFrame { width: pipe.w, height: pipe.h, rgba: &frame.0, hdr: pipe.hdr_out.then_some(frame.1.as_slice()), index });
+                let (rgba, yuv420) = if pipe.yuv420_out() { (&[][..], Some(frame.0.as_slice())) } else { (frame.0.as_slice(), None) };
+                prepare(&EncoderFrame { width: pipe.w, height: pipe.h, rgba, hdr: pipe.hdr_out.then_some(frame.1.as_slice()), yuv420, index });
             }
             frame
         })
@@ -340,15 +341,25 @@ impl Exporter {
         let two_pass = settings.video_format() == Format::H264 && settings.bitrate_mode == BitrateMode::Vbr2Pass;
         settings.h264_pass = if two_pass { H264Pass::First } else { H264Pass::Single };
         let range = export_range(&project, seq, &settings)?;
-        let pipe = Arc::new(Pipeline::new(project.clone(), seq, &settings, hdr_out)?);
+        let mut pipe = Pipeline::new(project.clone(), seq, &settings, hdr_out)?;
         let (f0, f1) = frame_span(pipe.rate, range);
         let nframes = (f1 - f0) as u64;
         if !settings.part_of_batch {
             progress.total.store(nframes * if two_pass { 2 } else { 1 }, Ordering::Relaxed);
             progress.set_status(format!("Exporting {} frames ({})", nframes, settings.format.label()));
         }
-        let (venc, declined) = make_venc(&settings, pipe.w, pipe.h, pipe.rate)?;
-        log::info!("{} export: {} encoder", settings.video_format().label(), venc.hardware().unwrap_or("software"));
+        let (mut venc, declined) = make_venc(&settings, pipe.w, pipe.h, pipe.rate)?;
+        // the GPU hands over the encoder's 4:2:0 planes instead of RGBA8, where both can
+        if pipe.yuv420_possible() && venc.accept_yuv420() {
+            pipe.set_yuv420_out();
+        }
+        let pipe = Arc::new(pipe);
+        log::info!(
+            "{} export: {} encoder{}",
+            settings.video_format().label(),
+            venc.hardware().unwrap_or("software"),
+            if pipe.yuv420_out() { ", 4:2:0 from the GPU" } else { "" }
+        );
         let warnings: Vec<String> = software_fallback(&settings, venc.as_ref(), declined).into_iter().collect();
         for w in &warnings {
             log::warn!("{w}");
@@ -768,11 +779,13 @@ impl Exporter {
     fn encode(&mut self, frames: &[(Vec<u8>, Vec<f32>)], f: i64) -> Result<Vec<EncodedPacket>> {
         let mut packets = Vec::new();
         for (k, (rgba, hdr)) in frames.iter().enumerate() {
+            let yuv = self.pipe.yuv420_out();
             let fr = EncoderFrame {
                 width: self.pipe.w,
                 height: self.pipe.h,
-                rgba,
+                rgba: if yuv { &[] } else { rgba },
                 hdr: self.pipe.hdr_out.then_some(hdr.as_slice()),
+                yuv420: yuv.then_some(rgba.as_slice()),
                 index: (f - self.f0) as u64 + k as u64,
             };
             packets.extend(self.venc.encode(&fr)?);

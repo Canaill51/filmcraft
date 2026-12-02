@@ -23,6 +23,10 @@ pub struct EncoderFrame<'a> {
     pub height: u32,
     pub rgba: &'a [u8],
     pub hdr: Option<&'a [f32]>,
+    /// The picture already in BT.709 limited-range 8-bit 4:2:0 as tight I420 (Y, then U, then V),
+    /// with the codes of [`crate::rgba_to_yuv420_8`]; `rgba` is then empty. Only for an encoder
+    /// that said yes to [`VideoEncoder::accept_yuv420`].
+    pub yuv420: Option<&'a [u8]>,
     pub index: u64,
 }
 
@@ -53,6 +57,13 @@ pub trait VideoEncoder: Send {
     }
     /// The hardware encoder doing the work ("NVENC", "VideoToolbox"), `None` for FilmCraft's own
     /// software encoders: what the export's [`crate::Report::encoder`] names.
+    /// Take the pictures as I420 ([`EncoderFrame::yuv420`]) instead of RGBA8 from now on,
+    /// converted by the export (on the GPU) with the codes of [`crate::rgba_to_yuv420_8`]. Asked
+    /// once, before the first picture; `false` keeps RGBA8.
+    fn accept_yuv420(&mut self) -> bool {
+        false
+    }
+
     fn hardware(&self) -> Option<&'static str> {
         None
     }
@@ -172,6 +183,17 @@ pub trait FrameRenderer: Send {
     fn render_plan_rgba8(&mut self, plan: &filmcraft_render::plan::FramePlan) -> Option<(usize, usize, Vec<u8>)> {
         let img = self.render_plan(plan)?;
         Some((img.w, img.h, img.over_black_rgba8()))
+    }
+
+    /// Whether [`Self::render_plan_yuv420`] converts on this renderer.
+    fn yuv420(&self) -> bool {
+        false
+    }
+
+    /// [`Self::render_plan_rgba8`] as tight I420 (Y, then U, then V; chroma of `ceil(w / 2)` x
+    /// `ceil(h / 2)`) with the codes of [`crate::rgba_to_yuv420_8`]. `None`: render it as RGBA8.
+    fn render_plan_yuv420(&mut self, _plan: &filmcraft_render::plan::FramePlan) -> Option<(usize, usize, Vec<u8>)> {
+        None
     }
 }
 

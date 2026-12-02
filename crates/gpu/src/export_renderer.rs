@@ -188,6 +188,32 @@ impl ExportRenderer {
         }
     }
 
+    /// Whether [`Self::render_plan_yuv420`] can convert on this device (it has f64 in shaders).
+    pub fn converts_yuv420(&self) -> bool {
+        self.compositor.converts_yuv420()
+    }
+
+    /// [`Self::render_plan_rgba8`] converted to BT.709 limited-range 4:2:0 on the GPU, with the
+    /// codes of `filmcraft_export::rgba_to_yuv420_8`, as tight I420 (width, height, Y then U then
+    /// V). `None` for a CPU frame or when the device cannot.
+    pub fn render_plan_yuv420(&mut self, plan: &FramePlan) -> Option<(usize, usize, Vec<u8>)> {
+        match plan {
+            FramePlan::Image(_) => None,
+            FramePlan::Layers { .. } | FramePlan::Composite { .. } => {
+                if device_failed() {
+                    return None;
+                }
+                let prep = prepare_with(plan, self.compositor.uploads_raw_16bit());
+                let (w, h, px) = self.compositor.render_export_yuv420_prepared(plan, Some(&prep))?;
+                if device_failed() {
+                    return None;
+                }
+                timing::add_frame();
+                Some((w as usize, h as usize, px))
+            }
+        }
+    }
+
     /// Composite a frame planned beforehand with [`Self::caps`] (the export plans a batch ahead on
     /// its own threads, see `filmcraft_export::FrameRenderer::takes_plans`), as [`Self::render`]
     /// returns it.

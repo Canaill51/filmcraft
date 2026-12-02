@@ -44,6 +44,7 @@ pub mod fx;
 pub mod lut;
 pub mod mask;
 mod transition;
+mod yuv;
 pub use export_renderer::ExportRenderer;
 pub use lut::GpuLut;
 pub use mask::GpuMask;
@@ -107,12 +108,16 @@ pub struct GpuCompositor {
     /// 16-bit Y'CbCr planes upload as they are (`R16Unorm`, [`OPTIONAL_FEATURES`]) instead of
     /// being converted to half floats first.
     raw16: bool,
+    /// Export conversion to 4:2:0 (None without f64 in shaders, or until first used).
+    yuv: Option<yuv::YuvStage>,
+    yuv_tried: bool,
 }
 
 /// Device features the compositor uses when the adapter has them; request them with
 /// [`optional_features`]. `TEXTURE_FORMAT_16BIT_NORM`: 10- and 12-bit Y'CbCr planes upload as
 /// their 16-bit codes, with no per-sample conversion on the CPU.
-pub const OPTIONAL_FEATURES: wgpu::Features = wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
+/// `SHADER_F64`: the export converts its output to 4:2:0 on the GPU with the CPU's exact codes.
+pub const OPTIONAL_FEATURES: wgpu::Features = wgpu::Features::TEXTURE_FORMAT_16BIT_NORM.union(wgpu::Features::SHADER_F64);
 
 /// The [`OPTIONAL_FEATURES`] `adapter` has, for its `DeviceDescriptor::required_features`.
 pub fn optional_features(adapter: &wgpu::Adapter) -> wgpu::Features {
@@ -549,6 +554,8 @@ impl GpuCompositor {
             cpu_adjustments: 0,
             uploaded_bytes: 0,
             raw16: device.features().contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM),
+            yuv: None,
+            yuv_tried: false,
         }
     }
 
@@ -1406,6 +1413,34 @@ impl GpuCompositor {
         let submission = self.queue.submit([enc.finish()]);
         export_renderer::timing::add_submit(t.elapsed());
         self.map_output(size, submission)
+    }
+
+    /// Whether this device converts the export to 4:2:0 ([`Self::render_export_yuv420_prepared`]).
+    pub fn converts_yuv420(&self) -> bool {
+        self.device.features().contains(wgpu::Features::SHADER_F64)
+    }
+
+    /// [`Self::render_export_rgba8_prepared`] converted on the GPU to BT.709 limited-range 8-bit
+    /// 4:2:0 with the codes of `filmcraft_export::rgba_to_yuv420_8`, read back as tight I420
+    /// (Y, then U, then V; chroma planes of `ceil(w / 2)` x `ceil(h / 2)`). `None` on a device
+    /// without f64 in shaders, or a failed read-back.
+    pub fn render_export_yuv420_prepared(&mut self, plan: &FramePlan, prep: Option<&PreparedPlan>) -> Option<(u32, u32, Vec<u8>)> {
+        if !self.yuv_tried {
+            self.yuv_tried = true;
+            self.yuv = yuv::YuvStage::new(&self.device);
+        }
+        self.yuv.as_ref()?;
+        let t = std::time::Instant::now();
+        self.render_plan(plan, prep, true, false);
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("filmcraft-composite-export-yuv420") });
+        self.resolve_export_rgba8(&mut enc)?;
+        let (_, out_view, (w, h)) = self.output.as_ref()?;
+        let (w, h) = (*w, *h);
+        let stage = self.yuv.as_mut()?;
+        stage.record(&self.device, &self.queue, &mut enc, out_view, w, h)?;
+        let submission = self.queue.submit([enc.finish()]);
+        export_renderer::timing::add_submit(t.elapsed());
+        self.yuv.as_ref()?.read(&self.device, submission)
     }
 
     /// Resolve `accum` (`Rgba16Float`) over black into `output` (`Rgba8Unorm`) through the

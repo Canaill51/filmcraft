@@ -41,6 +41,9 @@ struct NvencEncoder {
     y16: Vec<u16>,
     u16: Vec<u16>,
     v16: Vec<u16>,
+    /// The configuration and signal the session was opened with, to reopen it taking NV12
+    /// ([`VideoEncoder::accept_yuv420`]).
+    reopen: Option<(Config, Signal)>,
 }
 
 /// SEI payload types of the HDR10 static metadata (H.265 Annex D): mastering display colour volume
@@ -62,8 +65,8 @@ pub fn nvenc_signal(signal: &ColorSignal) -> Signal {
     Signal { primaries: signal.primaries, transfer: signal.transfer, matrix: signal.matrix, sei }
 }
 
-fn new_encoder(enc: Nvenc, w: u32, h: u32, rate: FrameRate, signal: ColorSignal) -> NvencEncoder {
-    NvencEncoder { enc, w, h, rate, signal, y: Vec::new(), u: Vec::new(), v: Vec::new(), y16: Vec::new(), u16: Vec::new(), v16: Vec::new() }
+fn new_encoder(enc: Nvenc, w: u32, h: u32, rate: FrameRate, signal: ColorSignal, reopen: Option<(Config, Signal)>) -> NvencEncoder {
+    NvencEncoder { enc, w, h, rate, signal, y: Vec::new(), u: Vec::new(), v: Vec::new(), y16: Vec::new(), u16: Vec::new(), v16: Vec::new(), reopen }
 }
 
 impl NvencEncoder {
@@ -120,6 +123,19 @@ impl VideoEncoder for NvencEncoder {
             }
             (true, None) => return Err(ExportError::Unsupported("NVENC Main 10 needs the HDR picture (EncoderFrame::hdr)".into())),
             (false, Some(_)) => return Err(ExportError::Unsupported("NVENC Main (8-bit) does not take HDR pictures".into())),
+            // the export's own 4:2:0 (converted on the GPU before the read-back): NV12 as it is
+            (false, None) if let Some(i420) = f.yuv420 => {
+                if self.enc.takes_rgba() {
+                    return Err(ExportError::Encode("NVENC: an I420 picture for an RGBA session".into()));
+                }
+                let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+                if i420.len() != w * h + 2 * cw * ch {
+                    return Err(ExportError::Encode(format!("NVENC: an I420 picture of {} bytes for {w}x{h}", i420.len())));
+                }
+                let (y, c) = i420.split_at(w * h);
+                let (u, v) = c.split_at(cw * ch);
+                self.enc.encode(y, u, v, f.index).map_err(|e| ExportError::Encode(format!("NVENC: {e}{hint}")))?
+            }
             // the GPU converts the RGBA picture itself (BT.709 limited range, the same codes as `rgba_to_yuv420_8`)
             (false, None) if self.enc.takes_rgba() => self.enc.encode_rgba(f.rgba, f.index).map_err(|e| ExportError::Encode(format!("NVENC: {e}{hint}")))?,
             (false, None) => {
@@ -145,6 +161,28 @@ impl VideoEncoder for NvencEncoder {
 
     fn hardware(&self) -> Option<&'static str> {
         Some("NVENC")
+    }
+
+    /// 8-bit: reopen an RGBA session as NV12 (before the first picture), keeping it where the
+    /// driver refuses. `FILMCRAFT_NVENC_YUV420=0` keeps RGBA input (benchmarks).
+    fn accept_yuv420(&mut self) -> bool {
+        if self.enc.is_ten_bit() || std::env::var("FILMCRAFT_NVENC_YUV420").is_ok_and(|v| v.trim() == "0") {
+            return false;
+        }
+        if !self.enc.takes_rgba() {
+            return true;
+        }
+        let Some((cfg, signal)) = self.reopen.as_ref() else { return false };
+        match Nvenc::with_signal(cfg, signal) {
+            Ok(enc) => {
+                self.enc = enc;
+                true
+            }
+            Err(why) => {
+                log::info!("NVENC NV12 session declined ({why}): keeping RGBA input");
+                false
+            }
+        }
     }
 }
 
@@ -264,7 +302,7 @@ fn factory_with(
     match open(&cfg) {
         Ok(enc) => {
             filmcraft_export::note_hw_encode_session();
-            Some(Ok(Box::new(new_encoder(enc, w, h, rate, s.signal))))
+            Some(Ok(Box::new(new_encoder(enc, w, h, rate, s.signal, Some((cfg, Signal::default()))))))
         }
         Err(why) => declined(&why),
     }
@@ -285,7 +323,7 @@ fn hevc_factory(w: u32, h: u32, rate: FrameRate, s: &ExportSettings) -> Option<R
     match open(&cfg, &nvenc_signal(&s.signal)) {
         Ok(enc) => {
             filmcraft_export::note_hw_encode_session();
-            Some(Ok(Box::new(new_encoder(enc, w, h, rate, s.signal))))
+            Some(Ok(Box::new(new_encoder(enc, w, h, rate, s.signal, Some((cfg, nvenc_signal(&s.signal)))))))
         }
         // no HEVC encoder here at all: not a hardware attempt, the export's own "encoder not available" error
         Err(why) if !super::hevc_available() => {

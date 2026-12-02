@@ -71,6 +71,8 @@ struct RendererPool {
     caps: filmcraft_render::plan::DeviceCaps,
     /// Every renderer composites frames planned beforehand ([`FrameRenderer::takes_plans`]).
     takes_plans: bool,
+    /// Every renderer converts to 4:2:0 ([`FrameRenderer::yuv420`]).
+    yuv420: bool,
     renderers: std::sync::Mutex<Vec<Box<dyn FrameRenderer>>>,
     available: std::sync::Condvar,
     /// A renderer panicked: the pool is retired and the rest of the export renders on the CPU.
@@ -82,7 +84,9 @@ impl RendererPool {
     fn new(renderers: Vec<Box<dyn FrameRenderer>>) -> Option<Self> {
         let adjust_side = renderers.iter().map(|r| r.caps().adjust_side).min()?;
         let takes_plans = renderers.iter().all(|r| r.takes_plans());
+        let yuv420 = renderers.iter().all(|r| r.yuv420());
         Some(Self {
+            yuv420,
             capacity: renderers.len(),
             caps: filmcraft_render::plan::DeviceCaps { adjust_side },
             takes_plans,
@@ -169,6 +173,8 @@ pub(crate) struct Pipeline {
     rgba8_direct: bool,
     /// Size of the rendered picture, which the RGBA8 paths place into the output frame.
     render_size: (usize, usize),
+    /// Frames are handed over as I420 ([`Self::set_yuv420_out`]).
+    yuv420_out: bool,
 }
 
 impl Drop for Pipeline {
@@ -308,6 +314,7 @@ impl Pipeline {
             overlay,
             rgba8_direct,
             render_size: (w as usize, h as usize),
+            yuv420_out: false,
         })
     }
 
@@ -337,6 +344,35 @@ impl Pipeline {
         Some(plan)
     }
 
+    /// Whether the GPU renderers can hand this export's frames over as I420 (the encoder's 4:2:0
+    /// planes, [`FrameRenderer::render_plan_yuv420`]): the RGBA8 path with frames planned ahead,
+    /// no video limiter, and a picture placed on whole chroma samples (even offset, inside the
+    /// frame, an odd size only against its edge), so that its planes are those of the placed
+    /// RGBA8 frame. `FILMCRAFT_EXPORT_YUV420=0` keeps RGBA8 (benchmarks).
+    pub(crate) fn yuv420_possible(&self) -> bool {
+        let (w, h) = (i64::from(self.w), i64::from(self.h));
+        let (iw, ih) = (self.render_size.0 as i64, self.render_size.1 as i64);
+        let (ox, oy) = self.geom.offset;
+        let fits = |o: i64, i: i64, n: i64| o >= 0 && o % 2 == 0 && o + i <= n && (i % 2 == 0 || o + i == n);
+        self.rgba8_out
+            && self.plans_ahead()
+            && self.renderer.as_ref().is_some_and(|pool| pool.yuv420)
+            && !self.effects.video_limiter.enabled
+            && fits(ox, iw, w)
+            && fits(oy, ih, h)
+            && std::env::var("FILMCRAFT_EXPORT_YUV420").map_or(true, |v| v.trim() != "0")
+    }
+
+    /// Hand every frame over as I420 from now on (the encoder took it, `VideoEncoder::accept_yuv420`).
+    pub(crate) fn set_yuv420_out(&mut self) {
+        self.yuv420_out = true;
+    }
+
+    /// Frames come out of [`Self::frame_planned`] as tight I420 (Y, U, V) instead of RGBA8.
+    pub(crate) fn yuv420_out(&self) -> bool {
+        self.yuv420_out
+    }
+
     /// Output frame `f` as straight sRGB RGBA8 at the output size, or for HDR exports the encoded
     /// R'G'B' floats (3 per pixel).
     pub fn frame(&self, f: i64, sources: &dyn SourceProvider) -> (Vec<u8>, Vec<f32>) {
@@ -344,7 +380,41 @@ impl Pipeline {
     }
 
     /// [`Self::frame`], composited from `plan` (the frame's [`Self::plan`]) when there is one.
+    /// With [`Self::yuv420_out`] the frame is tight I420 instead: converted on the GPU, or from
+    /// the RGBA8 frame on the CPU where the GPU did not draw it.
     pub(crate) fn frame_planned(&self, f: i64, plan: Option<FramePlan>, sources: &dyn SourceProvider) -> (Vec<u8>, Vec<f32>) {
+        if !self.yuv420_out {
+            return self.frame_rgba(f, plan, sources);
+        }
+        let (w, h) = self.render_size;
+        let i420_len = |w: usize, h: usize| w * h + 2 * w.div_ceil(2) * h.div_ceil(2);
+        // `FILMCRAFT_EXPORT_YUV420=cpu`: the CPU converts the RGBA8 frames (the reference the GPU codes must match)
+        let gpu = plan.as_ref().filter(|_| !std::env::var("FILMCRAFT_EXPORT_YUV420").is_ok_and(|v| v.trim() == "cpu"));
+        if let (Some(p @ (FramePlan::Layers { .. } | FramePlan::Composite { .. })), Some(pool)) = (gpu, self.renderer.as_ref()) {
+            let asked = web_time::Instant::now();
+            let got = pool
+                .with(|r| {
+                    crate::note_lock_wait(asked.elapsed());
+                    r.render_plan_yuv420(p)
+                })
+                .flatten()
+                .filter(|(gw, gh, px)| (*gw, *gh) == (w, h) && px.len() == i420_len(w, h));
+            if let Some((_, _, px)) = got {
+                note_gpu_frame();
+                return (self.place_yuv420(px), Vec::new());
+            }
+        }
+        let (rgba, _) = self.frame_rgba(f, plan, sources);
+        let (ow, oh) = (self.w as usize, self.h as usize);
+        let (mut y, mut u, mut v) = (Vec::new(), Vec::new(), Vec::new());
+        crate::timed(crate::Stage::Convert, || crate::rgba_to_yuv420_8(&rgba, ow, oh, &mut y, &mut u, &mut v));
+        y.extend_from_slice(&u);
+        y.extend_from_slice(&v);
+        (y, Vec::new())
+    }
+
+    /// [`Self::frame_planned`] as straight sRGB RGBA8 (or HDR floats).
+    fn frame_rgba(&self, f: i64, plan: Option<FramePlan>, sources: &dyn SourceProvider) -> (Vec<u8>, Vec<f32>) {
         let t = self.rate.tick_of(f);
         // The registered GPU renderer goes first; `None` (no adapter, a plan the GPU cannot
         // draw, any internal error) falls back to the CPU reference renderer below. A frame the
@@ -501,6 +571,32 @@ impl Pipeline {
             let start = (sy as usize * iw + sx0) * 4;
             row[x0 * 4..x1 * 4].copy_from_slice(&rgba[start..start + (x1 - x0) * 4]);
         });
+        out
+    }
+
+    /// [`Self::place_rgba8`] for the I420 planes of the rendered picture, placed as
+    /// [`Self::yuv420_possible`] allows (even offset, inside the frame): the margins are the codes
+    /// of opaque black (Y 16, Cb = Cr = 128).
+    fn place_yuv420(&self, i420: Vec<u8>) -> Vec<u8> {
+        let (w, h) = (self.w as usize, self.h as usize);
+        let (iw, ih) = self.render_size;
+        if (iw, ih) == (w, h) {
+            return i420;
+        }
+        let (ox, oy) = (self.geom.offset.0 as usize, self.geom.offset.1 as usize);
+        let (cw, ch, icw, ich) = (w.div_ceil(2), h.div_ceil(2), iw.div_ceil(2), ih.div_ceil(2));
+        let mut out = vec![16u8; w * h];
+        out.resize(w * h + 2 * cw * ch, 128);
+        let (yo, co) = out.split_at_mut(w * h);
+        let (uo, vo) = co.split_at_mut(cw * ch);
+        let (ys, cs) = i420.split_at(iw * ih);
+        let (us, vs) = cs.split_at(icw * ich);
+        let copy = |dst: &mut [u8], dw: usize, src: &[u8], sw: usize, sh: usize, x: usize, y: usize| {
+            dst.par_chunks_mut(dw).skip(y).take(sh).zip(src.par_chunks(sw)).for_each(|(d, s)| d[x..x + sw].copy_from_slice(s));
+        };
+        copy(yo, w, ys, iw, ih, ox, oy);
+        copy(uo, cw, us, icw, ich, ox / 2, oy / 2);
+        copy(vo, cw, vs, icw, ich, ox / 2, oy / 2);
         out
     }
 
