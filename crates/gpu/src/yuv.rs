@@ -29,8 +29,11 @@ const YUV_WGSL: &str = "
 struct Params { w: u32, h: u32, py: u32, pc: u32, uoff: u32, voff: u32, groups: u32, pad: u32 }
 @group(0) @binding(3) var<uniform> prm: Params;
 
-fn add(a: f32, b: f32) -> f32 { return f32(f64(a) + f64(b)); }
-fn sub(a: f32, b: f32) -> f32 { return f32(f64(a) - f64(b)); }
+// Sums and differences in f32: Vulkan rounds them correctly, and with no product among their
+// operands there is nothing to fuse. Products go through f64 (exact there, rounded once), so that
+// no f32 multiply exists for the driver to fuse into an FMA.
+fn add(a: f32, b: f32) -> f32 { return a + b; }
+fn sub(a: f32, b: f32) -> f32 { return a - b; }
 fn mul(a: f32, b: f32) -> f32 { return f32(f64(a) * f64(b)); }
 
 // |a - q·d|, exact: q·d has at most 48 significant bits and the difference of two values this
@@ -38,10 +41,11 @@ fn mul(a: f32, b: f32) -> f32 { return f32(f64(a) * f64(b)); }
 fn rem(a: f32, q: f32, d: f32) -> f64 { return abs(f64(a) - f64(q) * f64(d)); }
 
 // a / d correctly rounded to nearest even (d > 0, normal; the quotients here are far from the
-// subnormals). The f64 quotient is within a few f64 ULP, so the f32 answer is its rounding or a
-// neighbour of it: keep the one with the smallest exact remainder.
-fn div(a: f32, d: f32) -> f32 {
-    let q = f32(f64(a) / f64(d));
+// subnormals), with `rd` = 1 / d in f64. The f64 product a · rd is within a few f64 ULP of the
+// quotient, so the f32 answer is its rounding or a neighbour of it: keep the one with the smallest
+// exact remainder. (An f64 division costs several times a product on GPUs with slow f64.)
+fn div(a: f32, d: f32, rd: f64) -> f32 {
+    let q = f32(f64(a) * rd);
     if q == 0.0 { return q; }
     let b = bitcast<u32>(q);
     let lo = bitcast<f32>(b - 1u);
@@ -68,6 +72,8 @@ fn to_yuv420(@builtin(global_invocation_id) id: vec3<u32>) {
     let ch = (prm.h + 1u) / 2u;
     if gx >= prm.groups || cy >= ch { return; }
     let rows = min(prm.h - 2u * cy, 2u);
+    let ru = 1.0 / f64(tab[1024]);
+    let rv = 1.0 / f64(tab[1025]);
     var yw: array<u32, 4>;
     var uw = 0u;
     var vw = 0u;
@@ -88,8 +94,8 @@ fn to_yuv420(@builtin(global_invocation_id) id: vec3<u32>) {
                 let yc = code8(add(16.0, mul(219.0, yy)));
                 let sh = ((2u * k + dx) & 3u) * 8u;
                 yw[dy * 2u + (2u * k + dx) / 4u] |= yc << sh;
-                us = add(us, div(sub(tab[b], yy), tab[1024]));
-                vs = add(vs, div(sub(tab[r], yy), tab[1025]));
+                us = add(us, div(sub(tab[b], yy), tab[1024], ru));
+                vs = add(vs, div(sub(tab[r], yy), tab[1025], rv));
             }
         }
         // `128 + 224 · s / cnt` with cnt 1, 2 or 4: the division is exact as a product
