@@ -1240,6 +1240,12 @@ impl GpuCompositor {
         self.map_accumulator(size, submission)
     }
 
+    /// [`render_export_rgba8_prepared`](Self::render_export_rgba8_prepared) of a frame the
+    /// export planned ahead (#4737): this thread uploads the layers itself.
+    pub fn render_export_rgba8(&mut self, plan: &FramePlan) -> Option<(u32, u32, Vec<u8>)> {
+        self.render_export_rgba8_prepared(plan, None)
+    }
+
     /// Run the effect stage of a layer alone: `frame` decoded into its working image and `fx`
     /// applied, read back as linear premultiplied RGBA f32 (what `LayerFx` ops produce on the
     /// CPU from the same frame). None when the working image does not fit in a texture.
@@ -1589,6 +1595,14 @@ fn wait_submission_mapped<T>(
     rx: &std::sync::mpsc::Receiver<Result<(), T>>,
 ) -> Option<()> {
     device.poll(wgpu::PollType::Wait { submission_index, timeout: Some(MAP_TIMEOUT) }).ok()?;
+    rx.recv_timeout(MAP_TIMEOUT).ok()?.ok()
+}
+
+/// [`wait_mapped`] for a mapping whose copy went in submission `index`: it waits for that
+/// submission, not for what other users of the device submitted after it. (Another thread's poll
+/// may run the mapping's callback: the channel still gets it.)
+fn wait_mapped_after<T>(device: &wgpu::Device, rx: &std::sync::mpsc::Receiver<Result<(), T>>, index: wgpu::SubmissionIndex) -> Option<()> {
+    device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(MAP_TIMEOUT) }).ok()?;
     rx.recv_timeout(MAP_TIMEOUT).ok()?.ok()
 }
 
