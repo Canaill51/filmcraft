@@ -17,6 +17,32 @@ use crate::biplanar::{Biplanar, Geometry, to_frame};
 use crate::nvenc::device::Device;
 
 const MAX_SURFACES: u32 = 64;
+
+/// Local test instrumentation: per-stage NVDEC times, printed at session drop when
+/// FILMCRAFT_NVDEC_TIMING is set.
+pub(crate) mod timing {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    pub static PARSE: AtomicU64 = AtomicU64::new(0);
+    pub static MAP: AtomicU64 = AtomicU64::new(0);
+    pub static ALLOC: AtomicU64 = AtomicU64::new(0);
+    pub static COPY: AtomicU64 = AtomicU64::new(0);
+    pub static CONVERT: AtomicU64 = AtomicU64::new(0);
+    pub static FRAMES: AtomicU64 = AtomicU64::new(0);
+    pub fn add(c: &AtomicU64, t: std::time::Instant) {
+        c.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+    }
+    pub fn report() {
+        if std::env::var_os("FILMCRAFT_NVDEC_TIMING").is_none() {
+            return;
+        }
+        let n = FRAMES.load(Relaxed).max(1) as f64;
+        let ms = |c: &AtomicU64| c.load(Relaxed) as f64 / 1e6 / n;
+        eprintln!(
+            "nvdec timing: {} frames, ms/frame: parse+decode {:.2}, map {:.2}, alloc {:.2}, copy {:.2}, convert {:.2}",
+            n, ms(&PARSE), ms(&MAP), ms(&ALLOC), ms(&COPY), ms(&CONVERT)
+        );
+    }
+}
 const MAX_FRAME_BYTES: usize = 256 * 1024 * 1024;
 const MAX_PACKET_BYTES: usize = 64 * 1024 * 1024;
 const MAX_READY_BYTES: usize = 512 * 1024 * 1024;
@@ -80,6 +106,8 @@ fn validate(coded: (u32, u32), geometry: Geometry, reorder: usize) -> Result<u32
         return Err("NVDEC picture depth or crop is invalid".into());
     }
     let delay = u32::try_from(reorder).map_err(|_| "NVDEC reorder count overflows")?;
+    // Local test: FILMCRAFT_NVDEC_DELAY=n lets NVDEC decode n pictures ahead of the one read back.
+    let delay = delay.max(std::env::var("FILMCRAFT_NVDEC_DELAY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
     if delay >= MAX_SURFACES {
         return Err("NVDEC reorder count is too large".into());
     }
@@ -119,6 +147,8 @@ struct State {
     pending: Vec<CUVIDPARSERDISPINFO>,
     ready: Vec<(i64, VideoFrame)>,
     error: Option<String>,
+    /// Local test patch: the read-back buffer, kept from one picture to the next.
+    host: Vec<u8>,
 }
 impl State {
     fn sequence(&mut self, format: &CUVIDEOFORMAT) -> Result<i32, String> {
@@ -138,7 +168,7 @@ impl State {
         {
             return Err("NVDEC sequence differs from the stream configuration".into());
         }
-        let surfaces = u32::from(format.min_num_decode_surfaces).max(self.delay.checked_add(1).ok_or("NVDEC surface count overflows")?).max(2);
+        let surfaces = u32::from(format.min_num_decode_surfaces).saturating_add(self.delay).max(self.delay.checked_add(1).ok_or("NVDEC surface count overflows")?).max(2);
         if format.min_num_decode_surfaces == 0 || surfaces > MAX_SURFACES {
             return Err("NVDEC reported an invalid decode surface count".into());
         }
@@ -207,19 +237,24 @@ impl State {
         proc.progressive_frame = 1;
         proc.top_field_first = info.top_field_first;
         let (mut address, mut pitch) = (0u64, 0u32);
+        let t_map = std::time::Instant::now();
         // SAFETY: the validated picture index belongs to the live decoder. Both output
         // pointers and proc are writable, and Session has pushed the context on this thread.
         status(unsafe { (self.api.map)(self.decoder, info.picture_index, &mut address, &mut pitch, &mut proc) }, "cuvidMapVideoFrame64")?;
+        timing::add(&timing::MAP, t_map);
+        timing::FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.mapped.set(Some(address));
         let mapped = Mapped { api: self.api, decoder: self.decoder, address, outstanding: &self.mapped, active: true };
-        let frame = self.readback(address, pitch);
+        let mut host = std::mem::take(&mut self.host);
+        let frame = self.readback(address, pitch, &mut host);
         mapped.unmap()?;
+        self.host = host;
         let frame = frame?;
         self.ready.try_reserve(1).map_err(|e| format!("NVDEC output allocation failed: {e}"))?;
         self.ready.push((info.timestamp, frame));
         Ok(())
     }
-    fn readback(&self, address: u64, pitch: u32) -> Result<VideoFrame, String> {
+    fn readback(&self, address: u64, pitch: u32, host: &mut Vec<u8>) -> Result<VideoFrame, String> {
         if address == 0 {
             return Err("NVDEC returned a null mapped address".into());
         }
@@ -234,16 +269,25 @@ impl State {
             return Err("NVDEC output queue exceeds its memory limit".into());
         }
         address.checked_add(u64::try_from(total).map_err(|_| "NVDEC mapped size overflows")?).ok_or("NVDEC mapped address overflows")?;
-        let mut host = Vec::new();
-        host.try_reserve_exact(total).map_err(|e| format!("NVDEC readback allocation failed: {e}"))?;
-        host.resize(total, 0);
+        let t = std::time::Instant::now();
+        if host.len() != total {
+            host.clear();
+            host.try_reserve_exact(total).map_err(|e| format!("NVDEC readback allocation failed: {e}"))?;
+            host.resize(total, 0);
+        }
+        timing::add(&timing::ALLOC, t);
+        let t = std::time::Instant::now();
         // SAFETY: Session's separately boxed device outlives State and every synchronous callback;
         // it is immutable, and the CUDA context is current. No mutable Device references exist.
         let device = unsafe { self.device.as_ref() }.ok_or("NVDEC CUDA device is missing")?;
-        device.copy_to_host(address, &mut host)?;
+        device.copy_to_host(address, host)?;
+        timing::add(&timing::COPY, t);
+        let t = std::time::Instant::now();
         let luma = host.get(..luma_size).ok_or("NVDEC luma range is invalid")?;
         let chroma = host.get(luma_size..).ok_or("NVDEC chroma range is invalid")?;
-        to_frame(&Biplanar { luma, chroma, stride: pitch as usize, chroma_stride: pitch as usize, rows: self.coded.1 as usize }, &self.geometry)
+        let frame = to_frame(&Biplanar { luma, chroma, stride: pitch as usize, chroma_stride: pitch as usize, rows: self.coded.1 as usize }, &self.geometry);
+        timing::add(&timing::CONVERT, t);
+        frame
     }
 }
 fn mapped_layout(coded: (u32, u32), bits: u32, pitch: u32) -> Result<(usize, usize), String> {
@@ -392,6 +436,7 @@ impl Session {
             pending: Vec::new(),
             ready: Vec::new(),
             error: None,
+            host: Vec::new(),
         })))
         .ok_or("NVDEC state allocation is null")?;
         // From here on `Drop` frees the state, also when creating the parser fails.
@@ -448,6 +493,7 @@ impl Session {
         };
         // SAFETY: parser is live, payload and packet outlive this synchronous call. No reference
         // to State is live across it, so callbacks have exclusive access through their pointer.
+        let t_parse = std::time::Instant::now();
         let st = unsafe { (api.parse)(self.parser, &mut packet) };
         // SAFETY: as in `state()`; the parse call has returned, so no callback runs while this
         // reference lives (the readback below calls no parser function).
@@ -456,6 +502,8 @@ impl Session {
             return Err(error.clone());
         }
         status(st, "cuvidParseVideoData")?;
+        // parse time without the display callbacks' readback (drained below)
+        timing::add(&timing::PARSE, t_parse);
         match catch_unwind(AssertUnwindSafe(|| state.drain())) {
             Ok(result) => result?,
             Err(_) => return Err("NVDEC readback panicked".into()),
@@ -542,6 +590,7 @@ impl Session {
 }
 impl Drop for Session {
     fn drop(&mut self) {
+        timing::report();
         if let Err(e) = self.destroy(false) {
             log::warn!("NVDEC cleanup failed: {e}");
         }
@@ -656,6 +705,7 @@ mod tests {
             pending: Vec::new(),
             ready: Vec::new(),
             error: None,
+            host: Vec::new(),
         }
     }
     #[test]
