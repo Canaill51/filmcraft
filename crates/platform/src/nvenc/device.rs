@@ -2,7 +2,7 @@
 use std::ffi::c_void;
 
 #[cfg(target_os = "linux")]
-pub use cuda::Device;
+pub use cuda::{Device, HostBuffer};
 #[cfg(target_os = "windows")]
 pub use directx::Device;
 
@@ -76,6 +76,50 @@ mod cuda {
     type Push = unsafe extern "C" fn(*mut c_void) -> i32;
     type Pop = unsafe extern "C" fn(*mut *mut c_void) -> i32;
     type CopyToHost = unsafe extern "C" fn(*mut c_void, u64, usize) -> i32;
+    type AllocHost = unsafe extern "C" fn(*mut *mut c_void, usize) -> i32;
+    type FreeHost = unsafe extern "C" fn(*mut c_void) -> i32;
+
+    /// Page-locked host memory of the device's context (`cuMemAllocHost`): a copy from the GPU
+    /// lands there by DMA at the bus's speed, where pageable memory goes through the driver's own
+    /// staging at a fraction of it. Freed on drop, which must come before the [`Device`]'s.
+    pub struct HostBuffer {
+        ptr: std::ptr::NonNull<u8>,
+        len: usize,
+        context: *mut c_void,
+        free: FreeHost,
+        push: Push,
+        pop: Pop,
+    }
+
+    impl HostBuffer {
+        /// Bytes in the buffer (never zero).
+        pub fn size(&self) -> usize {
+            self.len
+        }
+        pub fn as_mut_slice(&mut self) -> &mut [u8] {
+            // SAFETY: `len` initialised bytes (zeroed at allocation) owned until drop, and
+            // `&mut self` makes this the only view.
+            unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+        }
+    }
+
+    impl Drop for HostBuffer {
+        fn drop(&mut self) {
+            // SAFETY: the buffer came from cuMemAllocHost in this context, which the Device still
+            // retains (its owner drops this first); push/pop balance on this thread.
+            unsafe {
+                let pushed = (self.push)(self.context) == 0;
+                let st = (self.free)(self.ptr.as_ptr().cast());
+                if st != 0 {
+                    log::warn!("cuMemFreeHost failed ({st})");
+                }
+                if pushed {
+                    let mut previous = std::ptr::null_mut();
+                    let _ = (self.pop)(&mut previous);
+                }
+            }
+        }
+    }
 
     /// A thread-local context stack entry; it cannot move to another thread.
     pub struct Current<'a> {
@@ -145,6 +189,30 @@ mod cuda {
 
         /// Copy a driver-owned device address into a bounded host slice. CUDA validates
         /// the source device range; the destination is always a live writable Rust slice.
+        /// `len` bytes of page-locked host memory, zeroed.
+        pub fn alloc_host(&self, len: usize) -> Result<HostBuffer, String> {
+            if len == 0 {
+                return Err("empty page-locked buffer".into());
+            }
+            let _current = self.push_current()?;
+            // SAFETY: the symbols have the driver API's signatures; the context is current, and
+            // the returned pointer is checked before use and owns `len` bytes until cuMemFreeHost.
+            unsafe {
+                let alloc: AllocHost = *self._library.get(b"cuMemAllocHost_v2\0").map_err(|e| e.to_string())?;
+                let free: FreeHost = *self._library.get(b"cuMemFreeHost\0").map_err(|e| e.to_string())?;
+                let push: Push = *self._library.get(b"cuCtxPushCurrent_v2\0").map_err(|e| e.to_string())?;
+                let pop: Pop = *self._library.get(b"cuCtxPopCurrent_v2\0").map_err(|e| e.to_string())?;
+                let mut p = std::ptr::null_mut();
+                let st = alloc(&mut p, len);
+                if st != 0 {
+                    return Err(format!("cuMemAllocHost failed ({st})"));
+                }
+                let ptr = std::ptr::NonNull::new(p.cast::<u8>()).ok_or("cuMemAllocHost returned null")?;
+                ptr.as_ptr().write_bytes(0, len);
+                Ok(HostBuffer { ptr, len, context: self.context, free, push, pop })
+            }
+        }
+
         pub fn copy_to_host(&self, source: u64, destination: &mut [u8]) -> Result<(), String> {
             let _current = self.push_current()?;
             source.checked_add(u64::try_from(destination.len()).map_err(|_| "CUDA copy length overflows")?).ok_or("CUDA copy address overflows")?;

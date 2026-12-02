@@ -14,7 +14,7 @@ use super::ffi::{
     cudaVideoCodec_HEVC, cudaVideoCreate_PreferCUVID, cudaVideoDeinterlaceMode_Weave, cudaVideoSurfaceFormat_NV12, cudaVideoSurfaceFormat_P016,
 };
 use crate::biplanar::{Biplanar, Geometry, to_frame};
-use crate::nvenc::device::Device;
+use crate::nvenc::device::{Device, HostBuffer};
 
 const MAX_SURFACES: u32 = 64;
 
@@ -149,6 +149,10 @@ struct State {
     error: Option<String>,
     /// Local test patch: the read-back buffer, kept from one picture to the next.
     host: Vec<u8>,
+    /// The page-locked read-back buffer when the driver gave one (`host` is the fallback).
+    pinned: Option<HostBuffer>,
+    /// Set once page-locked memory was refused: `host` from then on.
+    no_pinned: Cell<bool>,
 }
 impl State {
     fn sequence(&mut self, format: &CUVIDEOFORMAT) -> Result<i32, String> {
@@ -246,15 +250,17 @@ impl State {
         self.mapped.set(Some(address));
         let mapped = Mapped { api: self.api, decoder: self.decoder, address, outstanding: &self.mapped, active: true };
         let mut host = std::mem::take(&mut self.host);
-        let frame = self.readback(address, pitch, &mut host);
+        let mut pinned = self.pinned.take();
+        let frame = self.readback(address, pitch, &mut host, &mut pinned);
         mapped.unmap()?;
         self.host = host;
+        self.pinned = pinned;
         let frame = frame?;
         self.ready.try_reserve(1).map_err(|e| format!("NVDEC output allocation failed: {e}"))?;
         self.ready.push((info.timestamp, frame));
         Ok(())
     }
-    fn readback(&self, address: u64, pitch: u32, host: &mut Vec<u8>) -> Result<VideoFrame, String> {
+    fn readback(&self, address: u64, pitch: u32, host: &mut Vec<u8>, pinned: &mut Option<HostBuffer>) -> Result<VideoFrame, String> {
         if address == 0 {
             return Err("NVDEC returned a null mapped address".into());
         }
@@ -269,22 +275,40 @@ impl State {
             return Err("NVDEC output queue exceeds its memory limit".into());
         }
         address.checked_add(u64::try_from(total).map_err(|_| "NVDEC mapped size overflows")?).ok_or("NVDEC mapped address overflows")?;
-        let t = std::time::Instant::now();
-        if host.len() != total {
-            host.clear();
-            host.try_reserve_exact(total).map_err(|e| format!("NVDEC readback allocation failed: {e}"))?;
-            host.resize(total, 0);
-        }
-        timing::add(&timing::ALLOC, t);
-        let t = std::time::Instant::now();
         // SAFETY: Session's separately boxed device outlives State and every synchronous callback;
         // it is immutable, and the CUDA context is current. No mutable Device references exist.
         let device = unsafe { self.device.as_ref() }.ok_or("NVDEC CUDA device is missing")?;
-        device.copy_to_host(address, host)?;
+        let t = std::time::Instant::now();
+        if pinned.as_ref().is_some_and(|p| p.size() != total) {
+            *pinned = None;
+        }
+        if pinned.is_none() && !self.no_pinned.get() {
+            match device.alloc_host(total) {
+                Ok(p) => *pinned = Some(p),
+                Err(e) => {
+                    log::info!("NVDEC reads back through pageable memory: {e}");
+                    self.no_pinned.set(true);
+                }
+            }
+        }
+        let buf: &mut [u8] = match pinned.as_mut() {
+            Some(p) => p.as_mut_slice(),
+            None => {
+                if host.len() != total {
+                    host.clear();
+                    host.try_reserve_exact(total).map_err(|e| format!("NVDEC readback allocation failed: {e}"))?;
+                    host.resize(total, 0);
+                }
+                host.as_mut_slice()
+            }
+        };
+        timing::add(&timing::ALLOC, t);
+        let t = std::time::Instant::now();
+        device.copy_to_host(address, buf)?;
         timing::add(&timing::COPY, t);
         let t = std::time::Instant::now();
-        let luma = host.get(..luma_size).ok_or("NVDEC luma range is invalid")?;
-        let chroma = host.get(luma_size..).ok_or("NVDEC chroma range is invalid")?;
+        let luma = buf.get(..luma_size).ok_or("NVDEC luma range is invalid")?;
+        let chroma = buf.get(luma_size..).ok_or("NVDEC chroma range is invalid")?;
         let frame = to_frame(&Biplanar { luma, chroma, stride: pitch as usize, chroma_stride: pitch as usize, rows: self.coded.1 as usize }, &self.geometry);
         timing::add(&timing::CONVERT, t);
         frame
@@ -437,6 +461,8 @@ impl Session {
             ready: Vec::new(),
             error: None,
             host: Vec::new(),
+            pinned: None,
+            no_pinned: Cell::new(false),
         })))
         .ok_or("NVDEC state allocation is null")?;
         // From here on `Drop` frees the state, also when creating the parser fails.
@@ -706,6 +732,8 @@ mod tests {
             ready: Vec::new(),
             error: None,
             host: Vec::new(),
+            pinned: None,
+            no_pinned: Cell::new(false),
         }
     }
     #[test]
