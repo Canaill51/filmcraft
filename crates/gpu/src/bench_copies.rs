@@ -61,6 +61,39 @@ fn frame(device: &wgpu::Device, queue: &wgpu::Queue, up: bool, down: bool, src: 
     }
 }
 
+/// The bench source: `FILMCRAFT_BENCH_SRC=16` is a 10-bit 3840x2880 frame (the DJI HEVC clip),
+/// otherwise the 8-bit 2688x2016 one.
+fn source() -> (u32, u32, filmcraft_frame::PixelData) {
+    use filmcraft_frame::{Chroma, PixelData};
+    use std::sync::Arc;
+    if std::env::var("FILMCRAFT_BENCH_SRC").as_deref() == Ok("16") {
+        let (w, h) = (3840u32, 2880u32);
+        let (cw, ch) = (w / 2, h / 2);
+        let y: Vec<u16> = (0..w * h).map(|i| (64 + ((i % w) * 876 / w)) as u16).collect();
+        let u: Vec<u16> = (0..cw * ch).map(|i| (256 + (i / cw) * 512 / ch) as u16).collect();
+        let v: Vec<u16> = (0..cw * ch).map(|i| (800 - (i % cw) * 400 / cw) as u16).collect();
+        return (w, h, PixelData::Yuv16 { planes: [Arc::new(y), Arc::new(u), Arc::new(v)], chroma: Chroma::C420, bits: 10, alpha: None });
+    }
+    let (cw, ch) = (SW / 2, SH / 2);
+    let y: Vec<u8> = (0..SW * SH).map(|i| (16 + ((i % SW) * 219 / SW)) as u8).collect();
+    let u: Vec<u8> = (0..cw * ch).map(|i| (64 + (i / cw) * 128 / ch) as u8).collect();
+    let v: Vec<u8> = (0..cw * ch).map(|i| (200 - (i % cw) * 100 / cw) as u8).collect();
+    (SW, SH, PixelData::Yuv8 { planes: [Arc::new(y), Arc::new(u), Arc::new(v)], chroma: Chroma::C420, alpha: None })
+}
+
+/// A copy of `d` with fresh planes, as a decoder hands them over.
+fn fresh(d: &filmcraft_frame::PixelData) -> filmcraft_frame::PixelData {
+    use filmcraft_frame::PixelData;
+    use std::sync::Arc;
+    match d {
+        PixelData::Yuv8 { planes, chroma, alpha } => PixelData::Yuv8 { planes: planes.clone().map(|p| Arc::new((*p).clone())), chroma: *chroma, alpha: alpha.clone() },
+        PixelData::Yuv16 { planes, chroma, bits, alpha } => {
+            PixelData::Yuv16 { planes: planes.clone().map(|p| Arc::new((*p).clone())), chroma: *chroma, bits: *bits, alpha: alpha.clone() }
+        }
+        other => other.clone(),
+    }
+}
+
 #[test]
 #[ignore]
 fn bench_copies() {
@@ -94,19 +127,16 @@ fn bench_copies() {
 #[ignore]
 fn bench_composite() {
     use crate::GpuCompositor;
-    use filmcraft_frame::{Chroma, PixelData, VideoFrame};
+    use filmcraft_frame::VideoFrame;
     use filmcraft_geom::Affine;
     use filmcraft_render::Blend;
     use filmcraft_render::plan::{FramePlan, PlanLayer};
     use std::sync::Arc;
     use std::time::Duration;
     let Some((device, queue)) = crate::blend_tests::device() else { return };
-    let (cw, ch) = (SW / 2, SH / 2);
-    let y: Vec<u8> = (0..SW * SH).map(|i| (16 + ((i % SW) * 219 / SW)) as u8).collect();
-    let u: Vec<u8> = (0..cw * ch).map(|i| (64 + (i / cw) * 128 / ch) as u8).collect();
-    let v: Vec<u8> = (0..cw * ch).map(|i| (200 - (i % cw) * 100 / cw) as u8).collect();
-    let k = 2160.0 / SH as f64;
-    let m = Affine::translate((3840.0 - SW as f64 * k) / 2.0, 0.0).then_apply(&Affine::scale(k, k));
+    let (sw, sh, src) = source();
+    let k = 2160.0 / sh as f64;
+    let m = Affine::translate((3840.0 - sw as f64 * k) / 2.0, 0.0).then_apply(&Affine::scale(k, k));
     for threads in [1usize, 2, 4] {
         let t = Instant::now();
         let busy = std::sync::Mutex::new(Duration::ZERO);
@@ -117,9 +147,9 @@ fn bench_composite() {
                     let mut mine = Duration::ZERO;
                     for _ in 0..N / threads {
                         let frame = Arc::new(VideoFrame {
-                            width: SW,
-                            height: SH,
-                            data: PixelData::Yuv8 { planes: [Arc::new(y.clone()), Arc::new(u.clone()), Arc::new(v.clone())], chroma: Chroma::C420, alpha: None },
+                            width: sw,
+                            height: sh,
+                            data: fresh(&src),
                             color: filmcraft_color::ColorInfo::REC709,
                             par: (1, 1),
                             pts: Default::default(),
@@ -145,18 +175,16 @@ fn bench_composite() {
 #[ignore]
 fn bench_passes() {
     use crate::GpuCompositor;
-    use filmcraft_frame::{Chroma, PixelData, VideoFrame};
+    use filmcraft_frame::VideoFrame;
     use filmcraft_geom::Affine;
     use filmcraft_render::Blend;
     use filmcraft_render::plan::{FramePlan, PlanLayer};
     use std::sync::Arc;
     use std::time::Duration;
     let Some((device, queue)) = crate::blend_tests::device() else { return };
-    let (cw, ch) = (SW / 2, SH / 2);
-    let y = vec![100u8; (SW * SH) as usize];
-    let uv = vec![128u8; (cw * ch) as usize];
-    let k = 2160.0 / SH as f64;
-    let m = Affine::translate((3840.0 - SW as f64 * k) / 2.0, 0.0).then_apply(&Affine::scale(k, k));
+    let (sw, sh, src) = source();
+    let k = 2160.0 / sh as f64;
+    let m = Affine::translate((3840.0 - sw as f64 * k) / 2.0, 0.0).then_apply(&Affine::scale(k, k));
     let mut c = GpuCompositor::new(&device, &queue);
     c.yuv_tried = true;
     c.yuv = crate::yuv::YuvStage::new(&device);
@@ -164,9 +192,9 @@ fn bench_passes() {
         let mut d = Duration::ZERO;
         for _ in 0..N {
             let frame = Arc::new(VideoFrame {
-                width: SW,
-                height: SH,
-                data: PixelData::Yuv8 { planes: [Arc::new(y.clone()), Arc::new(uv.clone()), Arc::new(uv.clone())], chroma: Chroma::C420, alpha: None },
+                width: sw,
+                height: sh,
+                data: fresh(&src),
                 color: filmcraft_color::ColorInfo::REC709,
                 par: (1, 1),
                 pts: Default::default(),
