@@ -517,9 +517,9 @@ impl Session {
             payload: if payload.is_empty() { ptr::null() } else { payload.as_ptr() },
             timestamp: pts,
         };
+        let t_parse = std::time::Instant::now();
         // SAFETY: parser is live, payload and packet outlive this synchronous call. No reference
         // to State is live across it, so callbacks have exclusive access through their pointer.
-        let t_parse = std::time::Instant::now();
         let st = unsafe { (api.parse)(self.parser, &mut packet) };
         // SAFETY: as in `state()`; the parse call has returned, so no callback runs while this
         // reference lives (the readback below calls no parser function).

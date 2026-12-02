@@ -1717,6 +1717,8 @@ fn quad_bounds(l: &PlanLayer, w: u32, h: u32) -> Option<(u32, u32, u32, u32)> {
 }
 
 #[cfg(test)]
+mod bench_copies;
+#[cfg(test)]
 mod blend_tests;
 #[cfg(test)]
 mod fx_tests;

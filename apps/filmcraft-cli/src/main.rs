@@ -330,6 +330,12 @@ fn absolute(path: &str) -> String {
 #[tokio::main]
 async fn main() {
     cli().await;
+    if std::env::var_os("FILMCRAFT_GPU_TIMING").is_some() {
+        let t = filmcraft_gpu::export_renderer::timing::get();
+        let n = t.frames.max(1) as f64;
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3 / n;
+        eprintln!("gpu timing: {} frames, ms/frame: plan {:.2}, submit {:.2}, map_wait {:.2}, readout {:.2}", t.frames, ms(t.plan), ms(t.submit), ms(t.map_wait), ms(t.convert));
+    }
     if STDOUT_ERROR.load(Ordering::Relaxed) {
         std::process::exit(1);
     }
