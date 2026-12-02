@@ -18,6 +18,8 @@ default = []
 whisper = ["filmcraft-engine/whisper", "filmcraft-engine/speech-download"]
 
 [dependencies]
+# Local test patch: a wgpu backend for the CLI built alone (the app brings it through eframe).
+wgpu = { version = "30", default-features = false, features = ["wgsl", "vulkan"] }
 filmcraft-engine = { workspace = true }
 filmcraft-export = { workspace = true }
 filmcraft-project = { workspace = true }
