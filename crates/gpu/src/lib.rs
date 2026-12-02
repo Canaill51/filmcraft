@@ -43,6 +43,7 @@ pub mod export_renderer;
 pub mod fx;
 pub mod lut;
 pub mod mask;
+mod staging;
 mod transition;
 mod yuv;
 pub use export_renderer::ExportRenderer;
@@ -111,6 +112,8 @@ pub struct GpuCompositor {
     /// Export conversion to 4:2:0 (None without f64 in shaders, or until first used).
     yuv: Option<yuv::YuvStage>,
     yuv_tried: bool,
+    /// Upload buffers kept mapped between frames (no `write_texture` lock, no allocation).
+    stager: staging::Stager,
 }
 
 /// Device features the compositor uses when the adapter has them; request them with
@@ -556,6 +559,7 @@ impl GpuCompositor {
             raw16: device.features().contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM),
             yuv: None,
             yuv_tried: false,
+            stager: staging::Stager::default(),
         }
     }
 
@@ -602,12 +606,14 @@ impl GpuCompositor {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo { texture: &t, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            bytes,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * bpp), rows_per_image: Some(h) },
-            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-        );
+        if !self.stager.plane(&t, w, h, bpp, bytes) {
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: &t, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                bytes,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * bpp), rows_per_image: Some(h) },
+                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+        }
         self.uploaded_bytes += bytes.len() as u64;
         t.create_view(&Default::default())
     }
@@ -629,6 +635,7 @@ impl GpuCompositor {
         let (w, h) = (f.width, f.height);
         let d0 = self.dummy.clone();
         let dummy = || d0.clone();
+        let staged = self.stager.begin(&self.device, Self::upload_bytes(f));
         let up = match &f.data {
             PixelData::Rgba8(d) => {
                 let v = self.plane_texture(w, h, wgpu::TextureFormat::Rgba8UnormSrgb, d, 4);
@@ -721,9 +728,28 @@ impl GpuCompositor {
                 }
             }
         };
+        if staged {
+            self.stager.finish(&self.queue);
+        }
         self.uploads.insert(key, up);
         self.evict_uploads();
         key
+    }
+
+    /// The most upload-buffer room `f`'s planes take, whatever form they are uploaded in.
+    fn upload_bytes(f: &VideoFrame) -> u64 {
+        let (w, h) = (f.width, f.height);
+        let yuv = |chroma: &Chroma, alpha: bool, bpp: u32| {
+            let (sx, sy) = chroma.shifts();
+            let (cw, ch) = (w.div_ceil(1 << sx), h.div_ceil(1 << sy));
+            staging::plane_bytes(w, h, bpp) * (1 + u64::from(alpha)) + 2 * staging::plane_bytes(cw, ch, bpp)
+        };
+        match &f.data {
+            PixelData::Rgba8(_) => staging::plane_bytes(w, h, 4),
+            PixelData::RgbaF32(_) => staging::plane_bytes(w, h, 8),
+            PixelData::Yuv8 { chroma, alpha, .. } => yuv(chroma, alpha.is_some(), 1),
+            PixelData::Yuv16 { chroma, alpha, .. } => yuv(chroma, alpha.is_some(), 2),
+        }
     }
 
     /// Keep the most recent uploads (enough for several stacked layers + playback lookahead).
