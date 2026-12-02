@@ -167,6 +167,8 @@ pub(crate) struct Pipeline {
     /// with nothing to fit, no overlay): the renderers hand over the final 8-bit frame
     /// ([`FrameRenderer::render_rgba8`]).
     rgba8_direct: bool,
+    /// Size of the rendered picture, which the RGBA8 paths place into the output frame.
+    render_size: (usize, usize),
 }
 
 impl Drop for Pipeline {
@@ -260,22 +262,29 @@ impl Pipeline {
         };
         // what `finish` would do to a rendered frame besides encoding it to 8-bit over black: nothing
         let name_overlay = effects.name_overlay.enabled && !effects.name_overlay.text.trim().is_empty();
+        // Local test patch: a picture rendered at its size in the output frame (fitted, with bars or
+        // cropped, but not resampled) stays on the RGBA8 paths and is placed as RGBA8 rows over
+        // opaque black. The float path allocated, filled and converted a float frame the size of the
+        // output for it (a 2.7K clip in a 4K export: 133 MB a frame). `FILMCRAFT_EXPORT_RGBA8_PLACE=0`
+        // keeps the old rule (benchmarks).
+        let no_resample = geom.content.is_none_or(|c| c == (w as usize, h as usize));
+        let placeable = if std::env::var("FILMCRAFT_EXPORT_RGBA8_PLACE").is_ok_and(|v| v.trim() == "0") {
+            geom.offset == (0, 0) && (w, h) == (r.width, r.height) && no_resample
+        } else {
+            no_resample
+        };
         let rgba8_direct = !hdr_out
             && !settings.keeps_alpha()
             && overlay.is_none()
             && !name_overlay
             && !effects.timecode_overlay.enabled
-            && geom.offset == (0, 0)
-            && (w, h) == (r.width, r.height)
-            && geom.content.is_none_or(|c| c == (w as usize, h as usize));
+            && placeable;
         let rgba8_out = !hdr_out
             && !settings.keeps_alpha()
-            && geom.content.is_none()
-            && (w, h) == (r.width, r.height)
+            && placeable
             && overlay.is_none()
             && !(effects.name_overlay.enabled && !effects.name_overlay.text.trim().is_empty())
             && !effects.timecode_overlay.enabled
-            && !effects.video_limiter.enabled
             // `FILMCRAFT_EXPORT_GPU_RGBA8=0`: the CPU converts the read-back floats, as before (benchmarks)
             && std::env::var("FILMCRAFT_EXPORT_GPU_RGBA8").map_or(true, |v| v.trim() != "0");
         Ok(Pipeline {
@@ -298,6 +307,7 @@ impl Pipeline {
             effects,
             overlay,
             rgba8_direct,
+            render_size: (w as usize, h as usize),
         })
     }
 
@@ -355,9 +365,10 @@ impl Pipeline {
                     r.render_rgba8(&self.project, self.seq, t, self.opts, sources)
                 })
                 .flatten();
-            let (w, h) = (self.w as usize, self.h as usize);
-            if let Some((_, _, mut rgba)) = got.filter(|(gw, gh, px)| (*gw, *gh) == (w, h) && px.len() == w.saturating_mul(h).saturating_mul(4)) {
+            let (w, h) = self.render_size;
+            if let Some((_, _, rgba)) = got.filter(|(gw, gh, px)| (*gw, *gh) == (w, h) && px.len() == w.saturating_mul(h).saturating_mul(4)) {
                 note_gpu_frame();
+                let mut rgba = self.place_rgba8(rgba);
                 let lim = &self.effects.video_limiter;
                 if lim.enabled {
                     limit_rgba8(&mut rgba, lim.min_percent, lim.max_percent);
@@ -379,9 +390,14 @@ impl Pipeline {
                         r.render_plan_rgba8(&plan)
                     })
                     .flatten()
-                    .filter(|(w, h, _)| (*w, *h) == (self.w as usize, self.h as usize));
+                    .filter(|(w, h, px)| (*w, *h) == self.render_size && px.len() == w.saturating_mul(*h).saturating_mul(4));
                 if let Some((_, _, rgba)) = rgba {
                     note_gpu_frame();
+                    let mut rgba = self.place_rgba8(rgba);
+                    let lim = &self.effects.video_limiter;
+                    if lim.enabled {
+                        limit_rgba8(&mut rgba, lim.min_percent, lim.max_percent);
+                    }
                     return (rgba, Vec::new());
                 }
                 // the GPU could not draw it: the CPU reference renderer below does
@@ -458,6 +474,34 @@ impl Pipeline {
             limit_rgba8(&mut rgba, lim.min_percent, lim.max_percent);
         }
         (rgba, Vec::new())
+    }
+
+    /// [`Self::place`] for an RGBA8 picture of [`Self::render_size`] that needs no resampling: at
+    /// the geometry's offset (cropped at the edges) over opaque black, which is what the float path
+    /// gives the transparent margins once flattened over black.
+    fn place_rgba8(&self, rgba: Vec<u8>) -> Vec<u8> {
+        let (w, h) = (self.w as usize, self.h as usize);
+        let (iw, ih) = self.render_size;
+        let (ox, oy) = self.geom.offset;
+        if (iw, ih) == (w, h) && (ox, oy) == (0, 0) {
+            return rgba;
+        }
+        let mut out = vec![0u8; w * h * 4];
+        let x0 = ox.max(0) as usize;
+        let x1 = (ox + iw as i64).clamp(0, w as i64) as usize;
+        out.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+            for px in row.as_chunks_mut::<4>().0 {
+                px[3] = 255;
+            }
+            let sy = y as i64 - oy;
+            if x1 <= x0 || sy < 0 || sy >= ih as i64 {
+                return;
+            }
+            let sx0 = (x0 as i64 - ox) as usize;
+            let start = (sy as usize * iw + sx0) * 4;
+            row[x0 * 4..x1 * 4].copy_from_slice(&rgba[start..start + (x1 - x0) * 4]);
+        });
+        out
     }
 
     /// Fit the rendered picture into the output frame.
