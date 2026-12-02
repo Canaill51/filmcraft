@@ -90,6 +90,8 @@ pub struct GpuCompositor {
     /// Staging buffer of [`render_export_rgba8_prepared`](Self::render_export_rgba8_prepared).
     output_readback_buf: Option<(wgpu::Buffer, u64)>,
     uploads: HashMap<(usize, u32, u32), Uploaded>,
+    /// Uploads kept, see [`Self::set_upload_cache`].
+    upload_cache: usize,
     clock: u64,
     dummy: wgpu::TextureView,
     /// The effect stage (None on devices without compute shaders or storage textures: layers
@@ -546,6 +548,7 @@ impl GpuCompositor {
             accum_readback_buf: None,
             output_readback_buf: None,
             uploads: HashMap::new(),
+            upload_cache: 24,
             clock: 0,
             dummy,
             fx,
@@ -561,6 +564,14 @@ impl GpuCompositor {
             yuv_tried: false,
             stager: staging::Stager::default(),
         }
+    }
+
+    /// How many uploaded frames to keep for the next renders (24 by default: several stacked
+    /// layers and the playback lookahead). An uploaded frame keeps its planes alive, so that they
+    /// cannot go back to the decoder's plane pool ([`filmcraft_frame::pool`]) before it leaves.
+    pub fn set_upload_cache(&mut self, frames: usize) {
+        self.upload_cache = frames.max(1);
+        self.evict_uploads();
     }
 
     /// Whether 16-bit Y'CbCr planes upload as they are (the device has 16-bit normalized
@@ -752,12 +763,13 @@ impl GpuCompositor {
         }
     }
 
-    /// Keep the most recent uploads (enough for several stacked layers + playback lookahead).
+    /// Keep the [`Self::set_upload_cache`] most recent uploads.
     fn evict_uploads(&mut self) {
-        if self.uploads.len() > 24 {
+        let keep = self.upload_cache;
+        if self.uploads.len() > keep {
             let mut v: Vec<(u64, (usize, u32, u32))> = self.uploads.iter().map(|(k, u)| (u.last_used, *k)).collect();
             v.sort_unstable();
-            for (_, k) in v.into_iter().take(self.uploads.len() - 24) {
+            for (_, k) in v.into_iter().take(self.uploads.len() - keep) {
                 self.uploads.remove(&k);
             }
         }

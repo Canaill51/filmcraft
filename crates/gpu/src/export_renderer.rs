@@ -96,6 +96,9 @@ fn device_failed() -> bool {
     DEVICE_FAILED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Uploaded frames an export renderer keeps (stacked layers and transitions).
+const EXPORT_UPLOAD_CACHE: usize = 4;
+
 pub struct ExportRenderer {
     _instance: wgpu::Instance,
     #[expect(dead_code, reason = "kept for future frame-accuracy flows (readback fences)")]
@@ -148,7 +151,11 @@ impl ExportRenderer {
         if device_failed() {
             return None;
         }
-        let compositor = GpuCompositor::new(&device, &queue);
+        let mut compositor = GpuCompositor::new(&device, &queue);
+        // an export shows each source frame once, or for a few frames in a row (stills, slow
+        // motion), and four renderers each keeping 24 frames of a 10-bit 3840x2880 clip held
+        // 3 GB of planes the decoder had to allocate again
+        compositor.set_upload_cache(EXPORT_UPLOAD_CACHE);
         Some(Self { _instance: instance, device, queue, compositor })
     }
 
