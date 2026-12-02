@@ -654,12 +654,13 @@ fn gpu_hook_rgba8_direct_bypasses() {
     });
     assert_eq!((f32_calls, rgba8_calls, stats.frames, stats.fallbacks), (2, 0, 2, 0), "alpha export must use float render");
 
-    // 7c. Fitting / PAR / non-matching geometry -> bypasses `render_rgba8`, uses float `render`.
+    // 7c. Fitting without resampling (the picture rendered at its size and letterboxed) keeps
+    // `render_rgba8`: the 8-bit picture is placed over opaque black. Resampling (below) does not.
     let (f32_calls, rgba8_calls, stats) = run("final-letterbox", 0, &|s| {
         s.frame_size = Some((320, 240));
         s.scaling = crate::Scaling::ScaleToFit;
     });
-    assert_eq!((f32_calls, rgba8_calls, stats.frames, stats.fallbacks), (2, 0, 2, 0), "letterbox fitting must use float render");
+    assert_eq!((f32_calls, rgba8_calls, stats.frames, stats.fallbacks), (0, 2, 2, 0), "letterbox fitting places the 8-bit picture");
 
     let (f32_calls, rgba8_calls, stats) = run("final-mrq-downscale", 0, &|s| {
         s.frame_size = Some((160, 90));
